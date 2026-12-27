@@ -1,0 +1,111 @@
+"""Exercise the installer in disposable homes. Requires a free loopback port 7878."""
+
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class SetupTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="stack test ")
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.data = self.home / ".local/share/stackq"
+        self.cli = self.home / ".local/bin/stackq"
+        self.addCleanup(self.stop)
+        self.env = dict(os.environ, HOME=tmp.name)
+        self.env.setdefault("RUSTUP_HOME", str(Path.home() / ".rustup"))
+        self.env.setdefault("CARGO_HOME", str(Path.home() / ".cargo"))
+        self.env["PATH"] = self.env["CARGO_HOME"] + "/bin:" + self.env["PATH"]
+
+    def install(self, error=None):
+        result = subprocess.run(
+            ["bash", "setup.sh"], cwd=ROOT, env=self.env, capture_output=True, text=True
+        )
+        if error is None:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        else:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(error, result.stderr)
+
+    def call(self, *args):
+        return json.loads(subprocess.check_output([self.cli, "--json", *args], env=self.env))
+
+    def pid(self):
+        return int((self.data / "server.pid").read_text())
+
+    def stop(self):
+        path = self.data / "server.pid"
+        if path.is_symlink() or not path.is_file():
+            return
+        value = path.read_text().strip()
+        if not value.isdecimal() or not 1 < int(value) < 2**31:
+            return
+        pid = int(value)
+        command = subprocess.run(
+            ["ps", "-ww", "-p", str(pid), "-o", "command="], capture_output=True, text=True
+        ).stdout.strip()
+        if command == f"{self.data}/stackq serve --db {self.data}/stack.db":
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(100):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return
+                time.sleep(0.05)
+            self.fail("Test server did not exit")
+
+    def test_install_repeat_restart(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 7878))
+        self.install()
+        first = self.pid()
+        self.assertEqual(self.call("list"), [])
+        task = self.call("add", "demo", "Check setup")
+        self.install()
+        self.assertEqual(self.pid(), first)
+        self.assertEqual(self.call("list"), [task])
+        self.stop()
+        self.install()
+        self.assertNotEqual(self.pid(), first)
+        self.assertEqual(self.call("list"), [task])
+
+    def test_preserve_command(self):
+        self.cli.parent.mkdir(parents=True)
+        self.cli.write_text("keep")
+        self.install("Refusing to replace")
+        self.assertEqual(self.cli.read_text(), "keep")
+
+    def test_preserve_unmanaged_directory(self):
+        self.data.mkdir(parents=True)
+        binary = self.data / "stackq"
+        binary.write_text("keep")
+        self.install("Refusing to use unmanaged directory")
+        self.assertEqual(binary.read_text(), "keep")
+
+    def test_reject_links_and_concurrent_setup(self):
+        self.data.mkdir(parents=True)
+        (self.data / ".stackq-v1").write_text("stackq")
+        witness = self.home / "witness"
+        witness.write_text("keep")
+        for name in ["server.pid", "server.log", "stack.db", "stack.db-wal", "stackq"]:
+            path = self.data / name
+            path.symlink_to(witness)
+            self.install("Unsafe installation path")
+            self.assertEqual(witness.read_text(), "keep")
+            path.unlink()
+        (self.data / "setup.lock").mkdir()
+        self.install("Setup already running")
+
+
+if __name__ == "__main__":
+    unittest.main()
