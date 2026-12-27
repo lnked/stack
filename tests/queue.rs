@@ -175,6 +175,42 @@ async fn invalid_requests_leave_the_queue_unchanged() {
     let before = s.cli(&["list"]);
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     for (path, body, status, expected) in [
+        (
+            "tasks",
+            json!({"project":"A","title":"x","paths":["../out"]}),
+            400,
+            "escapes",
+        ),
+        (
+            "tasks",
+            json!({"project":"A","title":"x","depends_on":[1,99]}),
+            404,
+            "dependency not found",
+        ),
+        (
+            "tasks",
+            json!({"project":"A","title":"x","depends_on":[2]}),
+            409,
+            "cycle",
+        ),
+        (
+            "tasks/1/dependencies",
+            json!({"depends_on":[1]}),
+            400,
+            "integer",
+        ),
+        (
+            "tasks/1/dependencies",
+            json!({"depends_on":1}),
+            409,
+            "cycle",
+        ),
+        (
+            "tasks/99/dependencies",
+            json!({"depends_on":1}),
+            404,
+            "task not found",
+        ),
         ("tasks", json!({"project":"A","title":" "}), 400, "nonblank"),
         (
             "tasks",
@@ -274,7 +310,7 @@ fn external_bind_is_rejected() {
 fn failed_commit_rolls_back_every_mutation() {
     let dir = tempfile::tempdir().unwrap();
     let s = Server::start(dir.path());
-    // Fail at implicit commit, after SQLite has already produced the RETURNING row.
+    // Fail at commit, after SQLite has already produced the RETURNING row.
     let db = rusqlite::Connection::open(dir.path().join("queue.db")).unwrap();
     db.execute_batch(
         "
@@ -378,4 +414,143 @@ fn unavailable_database_busy_port_and_disconnected_client() {
         .output()
         .unwrap();
     assert!(json_error(disconnected).contains(&format!("127.0.0.1:{port}")));
+}
+
+#[test]
+fn dependencies_survive_restart_and_require_all_tasks_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path());
+    s.cli(&["add", "B", "base"]);
+    s.cli(&["add", "A", "middle", "--depends-on", "1"]);
+    s.cli(&["add", "A", "last", "--priority", "5"]);
+    for _ in 0..2 {
+        assert_eq!(s.cli(&["depend", "3", "2"])["depends_on"], json!([2]));
+    }
+    assert!(s.error(&["depend", "1", "3"]).contains("cycle"));
+    s.cli(&["add", "A", "free"]);
+    let last = s.cli(&[
+        "add",
+        "A",
+        "both",
+        "--depends-on",
+        "4",
+        "--depends-on",
+        "2",
+        "--priority",
+        "9",
+    ]);
+    assert_eq!(last["depends_on"], json!([2, 4]));
+    drop(s);
+    let s = Server::start(dir.path());
+    let next = || s.cli(&["next", "A", "--agent", "a"]);
+    assert_eq!(next()["id"], 4);
+    assert!(next().is_null());
+    assert_eq!(s.cli(&["next", "B", "--agent", "b"])["id"], 1);
+    assert!(s.error(&["depend", "1", "4"]).contains("not queued"));
+    assert!(next().is_null());
+    s.cli(&["release", "1", "--agent", "b"]);
+    assert!(next().is_null());
+    s.cli(&["next", "B", "--agent", "b"]);
+    s.cli(&["done", "1", "--agent", "b"]);
+    assert!(s.error(&["depend", "1", "4"]).contains("not queued"));
+    assert_eq!(next()["id"], 2);
+    s.cli(&["done", "2", "--agent", "a"]);
+    assert_eq!(next()["id"], 3);
+    assert!(next().is_null());
+    s.cli(&["done", "4", "--agent", "a"]);
+    assert_eq!(next()["id"], 5);
+}
+
+#[test]
+fn reservations_follow_ownership_across_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path());
+    for path in ["", "/tmp", "a/../../b", "a\nb"] {
+        s.error(&["add", "A", "bad", "--path", path]);
+    }
+    let task = s.cli(&[
+        "add",
+        "A",
+        "first",
+        "--path",
+        "./src//x/../lib/",
+        "--path",
+        "src/lib",
+        "--path",
+        "docs",
+    ]);
+    assert_eq!(task["paths"], json!(["docs", "src/lib"]));
+    assert_eq!(s.cli(&["next", "A", "--agent", "a"])["id"], 1);
+    drop(s);
+    let s = Server::start(dir.path());
+    let next = || s.cli(&["next", "A", "--agent", "b"]);
+    for path in ["src", "docs/file", "src/lib", ".", "src/library"] {
+        s.cli(&["add", "A", "other", "--path", path, "--priority", "1"]);
+    }
+    s.cli(&["add", "B", "other", "--path", "src"]);
+    assert_eq!(s.cli(&["next", "B", "--agent", "b"])["id"], 7);
+    assert_eq!(next()["id"], 6);
+    s.cli(&["done", "6", "--agent", "b"]);
+    for action in ["release", "done"] {
+        s.error(&[action, "1", "--agent", "b"]);
+        assert!(next().is_null());
+    }
+    assert_eq!(s.cli(&["release", "1", "--agent", "a"]), task);
+    assert_eq!(next()["id"], 2);
+    assert_eq!(next()["id"], 3);
+    assert!(next().is_null());
+    s.cli(&["done", "2", "--agent", "b"]);
+    assert_eq!(next()["id"], 4);
+    s.cli(&["done", "3", "--agent", "b"]);
+    s.cli(&["done", "4", "--agent", "b"]);
+    assert_eq!(next()["id"], 5);
+    assert!(next().is_null());
+    s.cli(&["done", "5", "--agent", "b"]);
+    assert_eq!(next()["id"], 1);
+}
+
+#[test]
+fn concurrent_servers_cannot_double_book_paths_or_create_cycles() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Server::start(dir.path());
+    let b = Server::start(dir.path());
+    let race = |first: &[&str], second: &[&str]| {
+        let barrier = Barrier::new(2);
+        thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                barrier.wait();
+                a.run(first)
+            });
+            barrier.wait();
+            let result = b.run(second);
+            [other.join().unwrap(), result]
+        })
+    };
+    for path in ["src", "src/main.rs"] {
+        a.cli(&["add", "A", "task", "--path", path]);
+    }
+    let claims = race(
+        &["--json", "next", "A", "--agent", "a"],
+        &["--json", "next", "A", "--agent", "b"],
+    );
+    let mut ids = Vec::new();
+    for claim in claims {
+        assert!(claim.status.success());
+        let task: Value = serde_json::from_slice(&claim.stdout).unwrap();
+        if !task.is_null() {
+            ids.push(task["id"].clone());
+        }
+    }
+    assert_eq!(ids, [json!(1)]);
+    a.cli(&["add", "B", "one"]);
+    a.cli(&["add", "B", "two"]);
+    let results = race(
+        &["--json", "depend", "3", "4"],
+        &["--json", "depend", "4", "3"],
+    );
+    assert_eq!(results.iter().filter(|r| r.status.success()).count(), 1);
+    assert_eq!(
+        json_error(results.into_iter().find(|r| !r.status.success()).unwrap()),
+        "dependency cycle"
+    );
 }

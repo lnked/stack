@@ -29,6 +29,12 @@ enum Command {
     },
     /// Enqueue a task
     Add(NewTask),
+    /// Make a queued task wait for another task
+    Depend {
+        id: i64,
+        #[command(flatten)]
+        dependency: Dependency,
+    },
     /// Show tasks in priority order
     List { project: Option<String> },
     /// Claim the next available task
@@ -55,6 +61,18 @@ struct NewTask {
     #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
     #[serde(default)]
     priority: i64,
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    depends_on: Vec<i64>,
+    #[arg(long = "path")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    paths: Vec<String>,
+}
+
+#[derive(clap::Args, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Dependency {
+    depends_on: i64,
 }
 
 #[derive(clap::Args, Serialize, Deserialize)]
@@ -80,6 +98,10 @@ struct Task {
     priority: i64,
     status: String,
     agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    depends_on: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    paths: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -118,6 +140,9 @@ async fn request(addr: SocketAddrV4, command: Command, json: bool) -> Result<(),
     let list = matches!(command, Command::List { .. });
     let request = match command {
         Command::Add(task) => client.post(format!("{base}/tasks")).json(&task),
+        Command::Depend { id, dependency } => client
+            .post(format!("{base}/tasks/{id}/dependencies"))
+            .json(&dependency),
         Command::List { project } => client
             .get(format!("{base}/tasks"))
             .query(&[("project", project)]),
@@ -169,5 +194,11 @@ fn table(tasks: &[Task]) {
             task.agent.as_deref().unwrap_or("-"),
             task.title
         );
+        if !task.depends_on.is_empty() {
+            println!("       depends on: {:?}", task.depends_on);
+        }
+        if !task.paths.is_empty() {
+            println!("       paths: {:?}", task.paths);
+        }
     }
 }
