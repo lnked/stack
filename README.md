@@ -23,8 +23,25 @@ If the server is already running, the script checks it and preserves the queue. 
 The database (`stack.db`), log (`server.log`), and process ID (`server.pid`) live in `~/.local/share/stackq/`.
 
 - **Stop** — Run `ps -p "$(cat ~/.local/share/stackq/server.pid)" -o command=`. Only run `kill PID` after confirming that the PID belongs to your `stackq serve` process. Replace `PID` with the number from `server.pid`.
-- **Update** — Stop the server, [back up the database](docs/queue.md#upgrade-and-rollback), update the clone, and run `bash setup.sh` again.
-- **After a reboot** — Run `bash setup.sh` again. For optional login startup, see [launchd](docs/integrations.md#optional-macos-login-service). Queues stay local to each computer.
+- **Upgrade the server** — Stop the server, [back up the database](docs/queue.md#upgrade-and-rollback), update the clone, and run `bash setup.sh` again.
+- **After a reboot** — Update the clone before rerunning `bash setup.sh`. The script rebuilds from that clone and can overwrite a newer CLI. For optional login startup, see [launchd](docs/integrations.md#optional-macos-login-service). Queues stay local to each computer.
+
+## Update the CLI
+
+On macOS and Linux, run these commands from any directory.
+
+```sh
+stackq update
+stackq --version
+```
+
+Starting with 0.2.0, `stackq update` compares the installed version with the package version on [Stack’s main branch](https://github.com/lnked/stack/tree/main). If the installed version is current or newer, the executable stays in place. For scripts, use `stackq --json update`.
+
+The updater needs network access, Git, Rust with Cargo, a C compiler and write access to the installation directory. It creates a temporary checkout under your home directory, builds a newer version with the locked dependencies and checks the executable before replacing it. Run the installed copy. The updater refuses to replace a development build inside a Git checkout. Your working copy and the `~/.local/bin/stackq` link stay intact. If the download, build or validation fails, the previous version remains available.
+
+No server is required. The command leaves the running server, database, queue and login settings alone. Direct launches and launchd use the updated executable the next time the server starts. Before restarting, follow the [server upgrade guide](docs/queue.md#upgrade-and-rollback). If you run `setup.sh` again, check that the version in the clone’s `Cargo.toml` is at least as new as `stackq --version`.
+
+**Coming from 0.1.0?** That version has no `update` command. Upgrade once using your original installation method from an up-to-date clone. For a managed installation, use the server upgrade steps above. For Cargo, run `cargo install --path . --locked --force` from the clone.
 
 ## Run the server in the foreground
 

@@ -1,4 +1,5 @@
 mod server;
+mod update;
 
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Update the installed CLI from the official main branch
+    Update,
     /// Run the local queue server
     Serve {
         #[arg(long, default_value = "stack.db")]
@@ -231,6 +234,7 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
     let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, cli.port);
     let result = match cli.command {
+        Command::Update => update::run(cli.json),
         Command::Serve { db } => server::serve(addr, db).await,
         command => request(addr, command, cli.json).await,
     };
@@ -300,7 +304,7 @@ async fn request(addr: SocketAddrV4, command: Command, json: bool) -> Result<(),
             .get(format!("{base}/history"))
             .query(&[("project", project)])
             .query(&[("id", id)]),
-        Command::Serve { .. } => unreachable!(),
+        Command::Serve { .. } | Command::Update => unreachable!(),
     };
     let response = request.send().await?;
     if !response.status().is_success() {
