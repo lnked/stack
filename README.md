@@ -4,6 +4,8 @@
 
 Stack is a local task queue for people and agents working across multiple projects. One server stores tasks in SQLite. Use the `stackq` CLI or the HTTP API to manage them. Run `stackq list` to see all projects or `stackq list demo` to see just the `demo` queue.
 
+[Leases, limits, review and history](docs/queue.md) · [Dashboard, GitHub, MCP and launchd](docs/integrations.md)
+
 ## Ask an agent to set up Stack
 
 On macOS or Linux, send this prompt to an agent with terminal access.
@@ -21,8 +23,8 @@ If the server is already running, the script checks it and preserves the queue. 
 The database (`stack.db`), log (`server.log`), and process ID (`server.pid`) live in `~/.local/share/stackq/`.
 
 - **Stop** — Run `ps -p "$(cat ~/.local/share/stackq/server.pid)" -o command=`. Only run `kill PID` after confirming that the PID belongs to your `stackq serve` process. Replace `PID` with the number from `server.pid`.
-- **Update** — Stop the server, update the clone, and run `bash setup.sh` again.
-- **After a reboot** — Run `bash setup.sh` again. Stack doesn't start automatically or sync queues across computers.
+- **Update** — Stop the server, [back up the database](docs/queue.md#upgrade-and-rollback), update the clone, and run `bash setup.sh` again.
+- **After a reboot** — Run `bash setup.sh` again. For optional login startup, see [launchd](docs/integrations.md#optional-macos-login-service). Queues stay local to each computer.
 
 ## Run the server in the foreground
 
@@ -61,11 +63,11 @@ Alice gets “Fix search” and Bob gets “Write the guide.” The task in `doc
 
 Each call to `next` immediately claims a task if one is available. Use `list` to inspect the queue without claiming anything.
 
-To finish a task or return it to the queue, use the ID from `next`. These IDs assume you started with an empty database.
+To finish a task or return it to the queue, use the IDs from `next` and set `ALICE_LEASE` and `BOB_LEASE` to the respective lease tokens. These IDs assume you started with an empty database.
 
 ```sh
-stackq done 2 --agent alice
-stackq release 1 --agent bob
+stackq done 2 --agent alice --lease "$ALICE_LEASE"
+stackq release 1 --agent bob --lease "$BOB_LEASE"
 stackq --json list demo
 ```
 
@@ -73,9 +75,11 @@ stackq --json list demo
 | --- | --- |
 | `queued` | Waiting for an agent. The task may be blocked. |
 | `running` | Claimed by an agent until `done` or `release`. |
+| `review` | Waiting for review |
+| `reviewing` | Claimed by a reviewer |
 | `done` | Complete and still visible in the list. |
 
-Use a unique agent name for each session. If an agent stops responding, confirm that it has stopped working before running `release` with its name. Stack doesn't automatically release abandoned tasks.
+Use a unique session name. Renew the lease with `heartbeat`. If an agent stops working and its lease expires, follow the [recovery procedure](docs/queue.md).
 
 ## Dependencies and paths
 
@@ -104,7 +108,7 @@ The server listens on `127.0.0.1:7878`. To change the port, use the same option 
 
 Press Ctrl+C to stop a foreground server. Use the same database file when you restart it. Without `--db`, the server uses `stack.db` in its working directory. SQLite may create companion files ending in `-wal` and `-shm` in WAL mode.
 
-**Use Stack only in a trusted local environment.** Stack checks the agent name on completion and release, but any local client can supply that name. There is no authentication. Keep the port private, avoid proxies and tunnels, and keep secrets out of task titles.
+**Use Stack only in a trusted local environment.** Keep each lease private. Stack checks the lease and agent name, but local clients can choose any name. There is no authentication. Keep the port private, avoid proxies and tunnels, and keep secrets out of task titles.
 
 ## HTTP API
 
@@ -120,13 +124,13 @@ curl -sS -H 'Content-Type: application/json' -d '{"project":"demo","agent":"work
 | `POST /tasks/{id}/dependencies` | `{"depends_on": 1}` | Task with the new dependency |
 | `GET /tasks` | No body. Optional query parameter `?project=demo`. | Array of tasks |
 | `POST /next` | `project`, `agent` | Claimed task or `null` if none is available |
-| `POST /tasks/{id}/done` | `agent` | Completed task |
-| `POST /tasks/{id}/release` | `agent` | Task returned to the queue |
+| `POST /tasks/{id}/done` | `agent`, `lease` | Completed task |
+| `POST /tasks/{id}/release` | `agent`, `lease` | Task returned to the queue |
 
 With a fresh database, the last request above returns the following task.
 
 ```json
-{"id":1,"project":"demo","title":"Update the example","priority":30,"status":"running","agent":"worker-3"}
+{"id":1,"project":"demo","title":"Update the example","priority":30,"status":"running","agent":"worker-3","lease":"<example>","expires_at":1800000000}
 ```
 
 Responses include `depends_on` and `paths` as sorted arrays of unique values and omit empty arrays. An invalid path returns HTTP 400. A missing ID returns 404. A dependency cycle, wrong owner, or invalid task state returns 409.
@@ -139,8 +143,9 @@ For scripts, use `stackq --json next demo --agent worker-3`. If no task is avail
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+python3 tests/adapters.py
 ```
 
-The [roadmap](https://github.com/lnked/stack/issues) includes task leases, reviews, GitHub and MCP integrations, and a web dashboard. You can currently add tasks through the CLI or HTTP API.
+[Project issues](https://github.com/lnked/stack/issues)
 
 The installer test requires Python 3 and a free port 7878. Run `python3 tests/setup.py` to start a server in a temporary home directory, verify that repeated setup preserves tasks and protects unrelated files, and stop the test server. If you have `codex-heavy`, run `~/.local/bin/codex-heavy -- python3 tests/setup.py` because the test overrides `HOME`.

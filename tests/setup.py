@@ -2,14 +2,13 @@
 
 import json
 import os
-from pathlib import Path
 import signal
 import socket
 import subprocess
 import tempfile
 import time
 import unittest
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -29,7 +28,12 @@ class SetupTest(unittest.TestCase):
 
     def install(self, error=None):
         result = subprocess.run(
-            ["bash", "setup.sh"], cwd=ROOT, env=self.env, capture_output=True, text=True
+            ["bash", "setup.sh"],
+            cwd=ROOT,
+            env=self.env,
+            check=False,
+            capture_output=True,
+            text=True,
         )
         if error is None:
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -38,7 +42,9 @@ class SetupTest(unittest.TestCase):
             self.assertIn(error, result.stderr)
 
     def call(self, *args):
-        return json.loads(subprocess.check_output([self.cli, "--json", *args], env=self.env))
+        return json.loads(
+            subprocess.check_output([self.cli, "--json", *args], env=self.env)
+        )
 
     def pid(self):
         return int((self.data / "server.pid").read_text())
@@ -52,7 +58,10 @@ class SetupTest(unittest.TestCase):
             return
         pid = int(value)
         command = subprocess.run(
-            ["ps", "-ww", "-p", str(pid), "-o", "command="], capture_output=True, text=True
+            ["ps", "-ww", "-p", str(pid), "-o", "command="],
+            check=False,
+            capture_output=True,
+            text=True,
         ).stdout.strip()
         if command == f"{self.data}/stackq serve --db {self.data}/stack.db":
             os.kill(pid, signal.SIGTERM)
@@ -78,6 +87,27 @@ class SetupTest(unittest.TestCase):
         self.install()
         self.assertNotEqual(self.pid(), first)
         self.assertEqual(self.call("list"), [task])
+
+    def test_old_server_requires_upgrade(self):
+        # Model a managed, live installation without touching the user's port.
+        self.data.mkdir(parents=True)
+        (self.data / ".stackq-v1").write_text("stackq")
+        (self.data / "server.pid").write_text(str(os.getpid()))
+        self.addCleanup((self.data / "server.pid").unlink, missing_ok=True)
+        binary = self.data / "stackq"
+        binary.write_text('#!/bin/sh\ntest "$2" = list\n')
+        binary.chmod(0o700)
+        fake_ps = self.home / "ps"
+        fake_ps.write_text(
+            f'#!/bin/sh\necho "{binary} serve --db {self.data}/stack.db"\n'
+        )
+        fake_ps.chmod(0o700)
+        self.env["PATH"] = str(self.home) + ":" + self.env["PATH"]
+        self.install("Lease support not confirmed")
+        self.assertFalse(self.cli.is_symlink())
+        binary.write_text('#!/bin/sh\ntest "$2" = list || test "$2" = settings\n')
+        self.install()
+        self.assertEqual(self.cli.resolve(), binary.resolve())
 
     def test_preserve_command(self):
         self.cli.parent.mkdir(parents=True)

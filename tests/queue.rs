@@ -75,6 +75,15 @@ impl Server {
     }
 }
 
+fn lease(t: &Value) -> &str {
+    t["lease"].as_str().unwrap()
+}
+
+fn public(mut t: Value) -> Value {
+    t.as_object_mut().unwrap().remove("lease");
+    t
+}
+
 fn json_error(output: Output) -> String {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stdout.is_empty());
@@ -99,7 +108,7 @@ fn priority_ownership_and_restart() {
     assert_eq!(claim["agent"], "x");
     drop(s);
     let s = Server::start(dir.path());
-    assert_eq!(s.cli(&["list", project])[0], claim);
+    assert_eq!(s.cli(&["list", project])[0], public(claim.clone()));
     let id = first["id"].to_string();
     for action in ["done", "release"] {
         assert!(
@@ -107,9 +116,13 @@ fn priority_ownership_and_restart() {
                 .contains("not running")
         );
     }
-    assert_eq!(s.cli(&["release", &id, "--agent", "x"]), first);
-    assert_eq!(s.cli(&["next", project, "--agent", "y"])["id"], first["id"]);
-    let done = s.cli(&["done", &id, "--agent", "y"]);
+    assert_eq!(
+        s.cli(&["release", &id, "--agent", "x", "--lease", lease(&claim)]),
+        first
+    );
+    let second_claim = s.cli(&["next", project, "--agent", "y"]);
+    assert_eq!(second_claim["id"], first["id"]);
+    let done = s.cli(&["done", &id, "--agent", "y", "--lease", lease(&second_claim)]);
     assert_eq!(done["status"], "done");
     assert_eq!(done["agent"], "y");
     for action in ["done", "release"] {
@@ -164,7 +177,10 @@ fn concurrent_claims_are_unique_and_isolated_by_project() {
     });
     winners.sort_by_key(|task| task["id"].as_i64().unwrap());
     assert_eq!(winners.len(), 4);
-    assert_eq!(s.cli(&["list"]), json!(winners));
+    assert_eq!(
+        s.cli(&["list"]),
+        json!(winners.into_iter().map(public).collect::<Vec<_>>())
+    );
 }
 
 #[tokio::test]
@@ -328,7 +344,7 @@ fn failed_commit_rolls_back_every_mutation() {
 
     db.execute_batch("DROP TRIGGER fail_commit;").unwrap();
     s.cli(&["add", "A", "running"]);
-    s.cli(&["next", "A", "--agent", "x"]);
+    let t = s.cli(&["next", "A", "--agent", "x"]);
     s.cli(&["add", "A", "queued"]);
     let before = s.cli(&["list"]);
     db.execute_batch(
@@ -339,12 +355,14 @@ fn failed_commit_rolls_back_every_mutation() {
     ",
     )
     .unwrap();
+    let events = s.cli(&["history"]);
     for args in [
-        ["next", "A", "--agent", "y"],
-        ["done", "1", "--agent", "x"],
-        ["release", "1", "--agent", "x"],
+        vec!["next", "A", "--agent", "y"],
+        vec!["done", "1", "--agent", "x", "--lease", lease(&t)],
+        vec!["release", "1", "--agent", "x", "--lease", lease(&t)],
     ] {
         assert_eq!(s.error(&args), "database error");
+        assert_eq!(s.cli(&["history"]), events);
         assert_eq!(s.cli(&["list"]), before);
     }
 }
@@ -443,21 +461,24 @@ fn dependencies_survive_restart_and_require_all_tasks_done() {
     drop(s);
     let s = Server::start(dir.path());
     let next = || s.cli(&["next", "A", "--agent", "a"]);
-    assert_eq!(next()["id"], 4);
+    let four = next();
+    assert_eq!(four["id"], 4);
     assert!(next().is_null());
-    assert_eq!(s.cli(&["next", "B", "--agent", "b"])["id"], 1);
+    let one = s.cli(&["next", "B", "--agent", "b"]);
+    assert_eq!(one["id"], 1);
     assert!(s.error(&["depend", "1", "4"]).contains("not queued"));
     assert!(next().is_null());
-    s.cli(&["release", "1", "--agent", "b"]);
+    s.cli(&["release", "1", "--agent", "b", "--lease", lease(&one)]);
     assert!(next().is_null());
-    s.cli(&["next", "B", "--agent", "b"]);
-    s.cli(&["done", "1", "--agent", "b"]);
+    let one = s.cli(&["next", "B", "--agent", "b"]);
+    s.cli(&["done", "1", "--agent", "b", "--lease", lease(&one)]);
     assert!(s.error(&["depend", "1", "4"]).contains("not queued"));
-    assert_eq!(next()["id"], 2);
-    s.cli(&["done", "2", "--agent", "a"]);
+    let two = next();
+    assert_eq!(two["id"], 2);
+    s.cli(&["done", "2", "--agent", "a", "--lease", lease(&two)]);
     assert_eq!(next()["id"], 3);
     assert!(next().is_null());
-    s.cli(&["done", "4", "--agent", "a"]);
+    s.cli(&["done", "4", "--agent", "a", "--lease", lease(&four)]);
     assert_eq!(next()["id"], 5);
 }
 
@@ -480,7 +501,8 @@ fn reservations_follow_ownership_across_restarts() {
         "docs",
     ]);
     assert_eq!(task["paths"], json!(["docs", "src/lib"]));
-    assert_eq!(s.cli(&["next", "A", "--agent", "a"])["id"], 1);
+    let one = s.cli(&["next", "A", "--agent", "a"]);
+    assert_eq!(one["id"], 1);
     drop(s);
     let s = Server::start(dir.path());
     let next = || s.cli(&["next", "A", "--agent", "b"]);
@@ -489,23 +511,31 @@ fn reservations_follow_ownership_across_restarts() {
     }
     s.cli(&["add", "B", "other", "--path", "src"]);
     assert_eq!(s.cli(&["next", "B", "--agent", "b"])["id"], 7);
-    assert_eq!(next()["id"], 6);
-    s.cli(&["done", "6", "--agent", "b"]);
+    let six = next();
+    assert_eq!(six["id"], 6);
+    s.cli(&["done", "6", "--agent", "b", "--lease", lease(&six)]);
     for action in ["release", "done"] {
         s.error(&[action, "1", "--agent", "b"]);
         assert!(next().is_null());
     }
-    assert_eq!(s.cli(&["release", "1", "--agent", "a"]), task);
-    assert_eq!(next()["id"], 2);
-    assert_eq!(next()["id"], 3);
+    assert_eq!(
+        s.cli(&["release", "1", "--agent", "a", "--lease", lease(&one)]),
+        task
+    );
+    let two = next();
+    assert_eq!(two["id"], 2);
+    let three = next();
+    assert_eq!(three["id"], 3);
     assert!(next().is_null());
-    s.cli(&["done", "2", "--agent", "b"]);
-    assert_eq!(next()["id"], 4);
-    s.cli(&["done", "3", "--agent", "b"]);
-    s.cli(&["done", "4", "--agent", "b"]);
-    assert_eq!(next()["id"], 5);
+    s.cli(&["done", "2", "--agent", "b", "--lease", lease(&two)]);
+    let four = next();
+    assert_eq!(four["id"], 4);
+    s.cli(&["done", "3", "--agent", "b", "--lease", lease(&three)]);
+    s.cli(&["done", "4", "--agent", "b", "--lease", lease(&four)]);
+    let five = next();
+    assert_eq!(five["id"], 5);
     assert!(next().is_null());
-    s.cli(&["done", "5", "--agent", "b"]);
+    s.cli(&["done", "5", "--agent", "b", "--lease", lease(&five)]);
     assert_eq!(next()["id"], 1);
 }
 
@@ -553,4 +583,239 @@ fn concurrent_servers_cannot_double_book_paths_or_create_cycles() {
         json_error(results.into_iter().find(|r| !r.status.success()).unwrap()),
         "dependency cycle"
     );
+}
+
+#[test]
+fn leases_expire_without_silently_releasing_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path());
+    s.cli(&["add", "A", "private title", "--path", "src"]);
+    s.error(&["next", "A", "--agent", "x", "--ttl", "0"]);
+    let first = s.cli(&["next", "A", "--agent", "x", "--ttl", "600"]);
+    let db = rusqlite::Connection::open(dir.path().join("queue.db")).unwrap();
+    db.execute("UPDATE leases SET expires_at=unixepoch()+20", [])
+        .unwrap();
+    let renewed = s.cli(&["heartbeat", "1", "--agent", "x", "--lease", lease(&first)]);
+    assert!(renewed["expires_at"].as_i64() >= first["expires_at"].as_i64());
+    assert!(renewed.get("lease").is_none());
+    s.error(&[
+        "reclaim",
+        "1",
+        "--agent",
+        "ops",
+        "--expires-at",
+        &renewed["expires_at"].to_string(),
+    ]);
+    db.execute("UPDATE leases SET expires_at=1", []).unwrap();
+    assert_eq!(s.cli(&["list"])[0]["expired"], true);
+    s.cli(&["add", "A", "blocked", "--path", "src/sub"]);
+    assert!(s.cli(&["next", "--any", "--agent", "x"]).is_null());
+    for op in ["heartbeat", "done", "release"] {
+        s.error(&[op, "1", "--agent", "x", "--lease", lease(&first)]);
+    }
+    s.error(&["reclaim", "1", "--agent", "ops", "--expires-at", "2"]);
+    let recover = ["reclaim", "1", "--agent", "ops", "--expires-at", "1"];
+    assert_eq!(s.cli(&recover)["status"], "queued");
+    let second = s.cli(&["next", "A", "--agent", "x"]);
+    assert_ne!(lease(&first), lease(&second));
+    s.error(&recover);
+    for op in ["heartbeat", "done", "release"] {
+        s.error(&[op, "1", "--agent", "x", "--lease", lease(&first)]);
+        s.error(&[op, "1", "--agent", "x"]);
+    }
+    s.cli(&["done", "1", "--agent", "x", "--lease", lease(&second)]);
+    let events = s.cli(&["history", "A", "--id", "1"]);
+    assert_eq!(events.as_array().unwrap().len(), 6);
+    assert_eq!(events[3]["action"], "reclaim");
+    assert_eq!(events[3]["previous_status"], "running");
+    assert_eq!(events[3]["status"], "queued");
+    assert_eq!(events[3]["agent"], "ops");
+    assert!(events[3]["time"].as_i64().unwrap() > 0);
+    for secret in [lease(&first), lease(&second), "private title"] {
+        assert!(!events.to_string().contains(secret));
+    }
+    assert_eq!(s.cli(&["history", "B"]), json!([]));
+}
+
+#[test]
+fn legacy_running_assignment_can_finish_or_return_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("queue.db")).unwrap();
+    db.execute_batch("CREATE TABLE tasks (id INTEGER PRIMARY KEY,project TEXT,title TEXT,priority INTEGER,status TEXT,agent TEXT);
+        INSERT INTO tasks VALUES(1,'A','old',0,'running','x'),(2,'A','other',0,'running','y');").unwrap();
+    let s = Server::start(dir.path());
+    assert_eq!(s.cli(&["done", "1", "--agent", "x"])["status"], "done");
+    s.cli(&["release", "2", "--agent", "y"]);
+    let claimed = s.cli(&["next", "A", "--agent", "y"]);
+    s.error(&["done", "2", "--agent", "y"]);
+    s.cli(&["done", "2", "--agent", "y", "--lease", lease(&claimed)]);
+}
+
+#[test]
+fn scheduling_settings_are_durable_and_atomic_across_servers() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Server::start(dir.path());
+    for project in ["A", "B", "A", "C"] {
+        a.cli(&["add", project, "task"]);
+    }
+    a.cli(&["priority", "3", "10"]);
+    a.cli(&["pause", "B"]);
+    a.cli(&["limit", "1", "--project", "A"]);
+    a.cli(&["limit", "2"]);
+    drop(a);
+    let a = Server::start(dir.path());
+    let b = Server::start(dir.path());
+    assert_eq!(a.cli(&["settings"])[2]["paused"], true);
+    let next = ["next", "--any", "--agent", "worker"];
+    let t = a.cli(&next);
+    assert_eq!(t["id"], 3);
+    b.error(&["priority", "3", "-1"]);
+    assert!(b.cli(&["next", "A", "--agent", "z"]).is_null());
+    assert!(b.cli(&["next", "B", "--agent", "z"]).is_null());
+    b.cli(&["resume", "B"]);
+    let barrier = Barrier::new(2);
+    let results = thread::scope(|scope| {
+        let other = scope.spawn(|| {
+            barrier.wait();
+            a.cli(&next)
+        });
+        barrier.wait();
+        let second = b.cli(&next);
+        [other.join().unwrap(), second]
+    });
+    let winners: Vec<_> = results.iter().filter(|v| !v.is_null()).collect();
+    assert_eq!(winners.len(), 1);
+    assert_eq!(winners[0]["id"], 2);
+    a.cli(&["limit", "0"]);
+    assert_eq!(a.cli(&next)["id"], 4);
+    a.cli(&["limit", "0", "--project", "A"]);
+    assert_eq!(a.cli(&next)["id"], 1);
+}
+
+#[test]
+fn review_is_independent_versioned_and_required_before_unlocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path());
+    s.error(&["add", "A", "task", "--review"]);
+    s.cli(&[
+        "add",
+        "A",
+        "task",
+        "--review",
+        "--coordinator",
+        "c",
+        "--path",
+        "src",
+    ]);
+    s.cli(&["add", "A", "dep", "--depends-on", "1"]);
+    s.cli(&["limit", "1"]);
+    let next = |agent| s.cli(&["next", "A", "--agent", agent]);
+    assert!(next("c").is_null());
+    let first = next("x");
+    s.cli(&["add", "A", "overlap", "--path", "src/lib"]);
+    s.error(&["done", "1", "--agent", "x", "--lease", lease(&first)]);
+    let submit = |t: &Value, v: &str| {
+        s.cli(&[
+            "submit",
+            "1",
+            "--agent",
+            "x",
+            "--lease",
+            lease(t),
+            "--version",
+            v,
+        ])
+    };
+    assert_eq!(submit(&first, "v1")["status"], "review");
+    assert!(next("y").is_null());
+    let review = |agent| s.cli(&["review-next", "--any", "--agent", agent]);
+    for name in ["x", "c"] {
+        assert!(review(name).is_null());
+    }
+    let r = review("r");
+    assert_eq!(r["version"], "v1");
+    assert_eq!(r["reviewer"], "r");
+    assert_eq!(r["status"], "reviewing");
+    assert!(review("other").is_null());
+    s.error(&[
+        "approve",
+        "1",
+        "--agent",
+        "r",
+        "--lease",
+        lease(&r),
+        "--version",
+        "v2",
+    ]);
+    s.cli(&[
+        "rework",
+        "1",
+        "--agent",
+        "r",
+        "--lease",
+        lease(&r),
+        "--version",
+        "v1",
+    ]);
+    s.cli(&["pause", "A"]);
+    assert!(next("x").is_null());
+    s.cli(&["resume", "A"]);
+    let second = next("x");
+    s.error(&[
+        "submit",
+        "1",
+        "--agent",
+        "x",
+        "--lease",
+        lease(&second),
+        "--version",
+        "v1",
+    ]);
+    submit(&second, "v2");
+    let r2 = review("r");
+    s.cli(&["release", "1", "--agent", "r", "--lease", lease(&r2)]);
+    let r3 = review("r");
+    s.error(&[
+        "approve",
+        "1",
+        "--agent",
+        "r",
+        "--lease",
+        lease(&r2),
+        "--version",
+        "v2",
+    ]);
+    let done = s.cli(&[
+        "approve",
+        "1",
+        "--agent",
+        "r",
+        "--lease",
+        lease(&r3),
+        "--version",
+        "v2",
+    ]);
+    assert_eq!(done["status"], "done");
+    assert_eq!(done["agent"], "x");
+    assert_eq!(done["version"], "v2");
+    assert_eq!(next("y")["id"], 2);
+    let events = s.cli(&["history", "--id", "1"]);
+    assert_eq!(events[4]["version"], "v1");
+    assert_eq!(events[4]["action"], "rework");
+}
+
+#[test]
+fn failed_history_insert_rolls_back_assignment() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path());
+    s.cli(&["add", "A", "task"]);
+    let db = rusqlite::Connection::open(dir.path().join("queue.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_event BEFORE INSERT ON history BEGIN SELECT RAISE(ABORT,'no'); END;",
+    )
+    .unwrap();
+    assert_eq!(s.error(&["next", "A", "--agent", "x"]), "database error");
+    assert_eq!(s.cli(&["list"])[0]["status"], "queued");
+    db.execute_batch("DROP TRIGGER reject_event").unwrap();
+    assert_eq!(s.cli(&["next", "A", "--agent", "x"])["status"], "running");
 }

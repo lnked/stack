@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Stack · Local queues</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="wrap">
+        <strong><span aria-hidden="true">▰</span> Stack</strong><small>Local queues</small
+        ><button id="refresh">Refresh</button>
+      </div>
+    </header>
+    <main class="wrap">
+      <h1>Project queues</h1>
+      <div id="projects"></div>
+      <p id="error" role="alert"></p>
+      <div class="filters">
+        <label
+          >Project<select id="project">
+            <option value="">All projects</option>
+          </select></label
+        >
+        <label
+          >Status<select id="status">
+            <option value="">All statuses</option>
+          </select></label
+        >
+        <label>Agent or task<input id="search" type="search" placeholder="Search…" /></label>
+      </div>
+      <section>
+        <h2>Tasks <small id="count"></small></h2>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Task</th>
+                <th>Project</th>
+                <th>Status</th>
+                <th>Agent / reviewer</th>
+                <th>Priority</th>
+              </tr>
+            </thead>
+            <tbody id="tasks"></tbody>
+          </table>
+        </div>
+      </section>
+      <section>
+        <h2>History</h2>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Local time</th>
+                <th>Project</th>
+                <th>Task</th>
+                <th>Agent</th>
+                <th>Action</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="events"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

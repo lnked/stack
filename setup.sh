@@ -42,6 +42,8 @@ if [[ -s "$pidfile" ]]; then
         [[ "$(ps -ww -p "$pid" -o command=)" == "$data/stackq serve --db $db" ]] ||
             fail "PID $pid is in use. Inspect $pidfile before retrying."
         "$data/stackq" --json list >/dev/null || fail "Server PID $pid is not responding"
+        "$data/stackq" --json settings >/dev/null 2>&1 ||
+            fail "Lease support not confirmed. Stop the old server and follow docs/queue.md before upgrading."
         [[ -L "$bin" ]] || ln -s "$data/stackq" "$bin"
         echo "Stack already running (PID $pid). List tasks with $bin list"
         exit 0

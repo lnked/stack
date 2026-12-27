@@ -1,0 +1,7 @@
+{
+  "demo": {
+    "repo": "example/demo",
+    "priorities": {"bug": 10, "urgent": 20},
+    "paths": {"docs": ["docs"], "backend": ["src/api"]}
+  }
+}
