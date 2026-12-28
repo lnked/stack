@@ -32,6 +32,7 @@ pub async fn serve(addr: SocketAddrV4, path: PathBuf) -> Result<(), Error> {
         "
         PRAGMA journal_mode=WAL;
         PRAGMA foreign_keys=ON;
+        BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS tasks (
             id INTEGER PRIMARY KEY,
             project TEXT NOT NULL,
@@ -92,6 +93,8 @@ pub async fn serve(addr: SocketAddrV4, path: PathBuf) -> Result<(), Error> {
     ",
     )?;
     integrations::init(&db)?;
+    let startup = crate::update::startup(&db)?;
+    db.execute_batch("COMMIT")?;
     let app = Router::new()
         .merge(integrations::routes())
         .merge(web::routes())
@@ -123,6 +126,9 @@ pub async fn serve(addr: SocketAddrV4, path: PathBuf) -> Result<(), Error> {
             },
         ))
         .with_state(Db(Arc::new(Mutex::new(db))));
+    if let Some(channel) = startup {
+        channel.committed()?;
+    }
     eprintln!("Listening on http://{addr}");
     axum::serve(listener, app).await?;
     Ok(())

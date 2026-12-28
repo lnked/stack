@@ -1,7 +1,11 @@
-//! Self-update runs independently of the HTTP service and the user's checkout.
+//! Install the CLI independently of the user's checkout.
+mod managed;
 use super::Error;
+use managed::Server;
+pub(super) use managed::startup;
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use serde_json::{Value, json};
+use std::net::SocketAddrV4;
 use std::{
     env,
     fs::{self, File, Metadata},
@@ -169,7 +173,14 @@ impl Drop for SetupLock {
     }
 }
 
-fn install(path: &Path, original: &Metadata, root: &Path, version: &str) -> Result<(), Error> {
+fn install(
+    path: &Path,
+    original: &Metadata,
+    root: &Path,
+    version: Option<&str>,
+    restart: bool,
+    addr: SocketAddrV4,
+) -> Result<Option<PathBuf>, Error> {
     let dir = path.parent().ok_or("missing installation directory")?;
     if dir.ancestors().any(|d| d.join(".git").exists()) {
         return Err("refusing to update an executable inside a Git checkout".into());
@@ -185,17 +196,37 @@ fn install(path: &Path, original: &Metadata, root: &Path, version: &str) -> Resu
     {
         return Err("refusing to replace an unsafe or changed installation".into());
     }
-    let built = build(root)?;
-    if !built.symlink_metadata()?.is_file() {
-        return Err("invalid build artifact".into());
+    let built = version.map(|_| build(root)).transpose()?;
+    let data = root.parent().unwrap().join(".local/share/stackq");
+    let managed = data.canonicalize().is_ok_and(|d| d == dir);
+    if managed && !data.symlink_metadata()?.is_dir() {
+        return Err("unsafe setup directory".into());
     }
-    let _setup = if dir.join(".stackq-v1").is_file() {
+    let _setup = if managed || dir.join(".stackq-v1").is_file() {
         let lock = dir.join("setup.lock");
         fs::create_dir(&lock).map_err(|e| format!("cannot lock setup directory: {e}"))?;
         Some(SetupLock(lock))
     } else {
         None
     };
+    let mut server = if managed {
+        Server::find(dir, addr)?
+    } else {
+        None
+    };
+    if restart && server.is_none() {
+        return Err("no running setup.sh server to restart".into());
+    }
+    let (Some(built), Some(version)) = (built, version) else {
+        let server = server.as_mut().ok_or("missing managed server")?;
+        return server
+            .upgrade(path, original)
+            .map(Some)
+            .map_err(|e| server.recover(path, original, e));
+    };
+    if !built.symlink_metadata()?.is_file() {
+        return Err("invalid build artifact".into());
+    }
     // Stage on the destination filesystem. Close the writer before executing on Linux.
     let staging = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
@@ -246,13 +277,27 @@ fn install(path: &Path, original: &Metadata, root: &Path, version: &str) -> Resu
     if !installed() {
         return Err(preserve("installation changed during final verification"));
     }
+    let result = result.and_then(|_| {
+        server
+            .as_mut()
+            .map(|s| s.upgrade(path, &expected))
+            .transpose()
+    });
     if let Err(error) = result {
+        if !installed() {
+            return Err(preserve(&format!(
+                "{error}; installation changed during restart"
+            )));
+        }
         if exchange().is_err() || !same_file(path, original) || !same_file(&candidate, &expected) {
             return Err(preserve(&format!("{error}; could not confirm rollback")));
         }
-        return Err(error);
+        return Err(match server {
+            Some(mut s) => s.recover(path, original, error),
+            None => error,
+        });
     }
-    Ok(())
+    result
 }
 
 fn source_directory() -> Result<tempfile::TempDir, Error> {
@@ -277,7 +322,7 @@ fn source_directory() -> Result<tempfile::TempDir, Error> {
         .tempdir_in(home)?)
 }
 
-pub(super) fn run(json_output: bool) -> Result<(), Error> {
+pub(super) fn run(json_output: bool, restart: bool, addr: SocketAddrV4) -> Result<(), Error> {
     let path = env::current_exe()?.canonicalize()?;
     let file = File::open(&path)?;
     let original = file.metadata()?;
@@ -296,16 +341,28 @@ pub(super) fn run(json_output: bool) -> Result<(), Error> {
     if !json_output {
         println!("Current: {CURRENT}\nAvailable: {available}");
     }
-    if updated {
-        install(&path, &original, root.path(), &available)?;
-    }
+    let backup = if updated || restart {
+        install(
+            &path,
+            &original,
+            root.path(),
+            updated.then_some(available.as_str()),
+            restart,
+            addr,
+        )?
+    } else {
+        None
+    };
     let version = if updated { available.as_str() } else { CURRENT };
     if json_output {
         println!(
             "{}",
-            json!({"current":CURRENT,"available":available,"updated":updated,"version":version})
+            json!({"current":CURRENT,"available":available,"updated":updated,"version":version,"restarted":backup.is_some(),"backup":backup})
         );
     } else {
+        if let Some(backup) = backup {
+            println!("Server restarted. Backup: {}", backup.display());
+        }
         println!("stackq {version}");
     }
     Ok(())

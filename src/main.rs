@@ -23,8 +23,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Update the installed CLI from the official main branch
-    Update,
+    /// Update the installed CLI and running setup.sh server from main
+    Update {
+        /// Restart the managed server even if the CLI is already current
+        #[arg(long)]
+        restart: bool,
+    },
     /// Run the local queue server
     Serve {
         #[arg(long, default_value = "stack.db")]
@@ -256,7 +260,7 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
     let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, cli.port);
     let result = match cli.command {
-        Command::Update => update::run(cli.json),
+        Command::Update { restart } => update::run(cli.json, restart, addr),
         Command::Serve { db } => server::serve(addr, db).await,
         command => request(addr, command, cli.json).await,
     };
@@ -332,7 +336,7 @@ async fn request(addr: SocketAddrV4, command: Command, json: bool) -> Result<(),
             .get(format!("{base}/history"))
             .query(&[("project", project)])
             .query(&[("id", id)]),
-        Command::Serve { .. } | Command::Update => unreachable!(),
+        Command::Serve { .. } | Command::Update { .. } => unreachable!(),
     };
     let response = request.send().await?;
     if !response.status().is_success() {

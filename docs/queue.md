@@ -73,6 +73,10 @@ Removed tasks disappear from lists and claims. History records a `remove` event 
 
 ## Upgrade and rollback
 
-Stop all writers before upgrading. Keep an offline backup of the stopped database including any WAL files. Upgrade server and clients together. Startup adds tables and a view and records a snapshot for existing tasks. Already running legacy tasks can still be finished or released once by the original agent without a lease. Every subsequent claim requires a lease.
+For a running setup.sh server, pause clients and any other writers and run `stackq update` (0.3.0+). Stack builds and verifies the replacement before stopping the server. It then uses SQLite to save and check a standalone snapshot including committed WAL changes in `~/.local/share/stackq/backup-*/stack.db`. Keep the printed path private. No old WAL or SHM files belong with this snapshot. Backups remain until you remove them.
+
+The new process binds the port and checks the queue before committing startup SQL. A failed startup before commit rolls back that transaction. On failure Stack attempts to restore and restart the previous executable if the installation is unchanged. If Stack cannot make a backup, the server stays stopped. Make a manual backup before restarting it. After commit Stack never overwrites the live queue with a snapshot. Check the reported error, PID and log before any manual recovery.
+
+For manual upgrades, stop all writers. Keep an offline backup of the stopped database including any WAL files. Upgrade server and clients together. Startup adds tables and a view and records a snapshot for existing tasks. Already running legacy tasks can still be finished or released once by the original agent without a lease. Every subsequent claim requires a lease.
 
 Older binaries ignore reservations or review state they do not recognize. Never run old and new servers against the same database. For rollback, stop all clients and the server, keep the current database separately, then restore the complete pre-upgrade backup and matching binaries. Reconcile later changes before accepting work again.

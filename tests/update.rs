@@ -280,3 +280,314 @@ fn replacement_during_final_check_keeps_both_replacement_and_backup() {
     let backup = Path::new(message.split_once("files retained in ").unwrap().1).join("stackq");
     assert_eq!(backup.metadata().unwrap().ino(), ino);
 }
+
+struct Running {
+    h: Home,
+    port: String,
+    original: u32,
+}
+
+impl Running {
+    fn new() -> Self {
+        Self::start(Home::new(true))
+    }
+    fn start(h: Home) -> Self {
+        let dir = h.target.parent().unwrap();
+        let db = dir.join("stack.db");
+        fs::remove_file(&db).unwrap();
+        let log = File::create(dir.join("server.log")).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+            .to_string();
+        let mut server = Command::new(&h.target)
+            .args(["--port", &port, "serve", "--db"])
+            .arg(db)
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let original = server.id();
+        std::thread::spawn(move || server.wait().unwrap());
+        fs::write(dir.join("server.pid"), format!("{original}\n")).unwrap();
+        let running = Self { h, port, original };
+        for _ in 0..100 {
+            if running.call(&["list"]).status.success() {
+                assert!(running.call(&["add", "demo", "preserved"]).status.success());
+                return running;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        panic!("test server failed to start")
+    }
+
+    fn call(&self, args: &[&str]) -> Output {
+        Command::new(BIN)
+            .args(["--json", "--port", &self.port])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn update(&self, version: &str, restart: bool) -> Output {
+        let mut cmd = self.h.cmd("", version);
+        cmd.args(["--json", "--port", &self.port, "update"]);
+        if restart {
+            cmd.arg("--restart");
+        }
+        cmd.output().unwrap()
+    }
+
+    fn pid(&self) -> u32 {
+        fs::read_to_string(self.h.target.with_file_name("server.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    fn check(&self) {
+        let out = self.call(&["list"]);
+        assert!(out.status.success(), "{out:?}");
+        let tasks: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(tasks[0]["title"], "preserved");
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        for id in [self.original, self.pid()] {
+            let ps = Command::new("/bin/ps")
+                .args(["-ww", "-p", &id.to_string(), "-o", "command="])
+                .output()
+                .unwrap();
+            let args = String::from_utf8_lossy(&ps.stdout);
+            let db = self.h.target.with_file_name("stack.db");
+            if args.trim_end().ends_with(&format!(
+                " --port {} serve --db {}",
+                self.port,
+                db.display()
+            )) {
+                let pid = rustix::process::Pid::from_raw(id as i32).unwrap();
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+            }
+        }
+    }
+}
+
+#[test]
+fn restart_current_server_snapshots_wal_and_preserves_queue() {
+    let running = Running::new();
+    let dir = running.h.target.parent().unwrap();
+    assert!(dir.join("stack.db-wal").metadata().unwrap().len() > 0);
+    let unchanged = running.update(CURRENT, false);
+    assert!(unchanged.status.success());
+    assert_eq!(running.pid(), running.original);
+    let out = running.update(CURRENT, true);
+    assert!(out.status.success(), "{out:?}");
+    assert_ne!(running.pid(), running.original);
+    running.check();
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["updated"], false);
+    assert_eq!(result["restarted"], true);
+    let backup = Path::new(result["backup"].as_str().unwrap());
+    assert_eq!(backup.metadata().unwrap().mode() & 0o777, 0o600);
+    assert_eq!(
+        backup.parent().unwrap().metadata().unwrap().mode() & 0o777,
+        0o700
+    );
+    let db = rusqlite::Connection::open(backup).unwrap();
+    assert_eq!(
+        db.query_row("SELECT title FROM tasks", [], |row| row.get::<_, String>(0))
+            .unwrap(),
+        "preserved"
+    );
+    assert!(!running.h.home.path().join("built").exists());
+    let lock = dir.join("caller.lock");
+    let file = File::create(&lock).unwrap();
+    file.try_lock().unwrap();
+    let mut cmd = running.h.cmd("", CURRENT);
+    // Pass an inherited lock to the updater as a heavy-job launcher would.
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    let fd = file.as_raw_fd();
+    unsafe {
+        // SAFETY: file stays open across fork and fcntl is async-signal-safe.
+        cmd.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let again = cmd
+        .args(["--port", &running.port, "update", "--restart"])
+        .output()
+        .unwrap();
+    assert!(again.status.success(), "{again:?}");
+    drop(file);
+    File::open(lock).unwrap().try_lock().unwrap();
+    running.check();
+}
+
+#[test]
+fn upgrade_restarts_server_and_rolls_back_failed_startup() {
+    for success in [false, true] {
+        let running = Running::new();
+        let ino = running.h.target.metadata().unwrap().ino();
+        if success {
+            script(
+                &running.h.home.path().join("candidate"),
+                &format!(
+                    r#"
+case "$1" in
+    --version) echo 'stackq 1.0.0' ;;
+    *) exec "{BIN}" "$@" ;;
+esac"#
+                ),
+            );
+        }
+        let out = running.update("1.0.0", false);
+        if success {
+            assert!(out.status.success(), "{out:?}");
+            let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(result["updated"], true);
+            assert_eq!(result["restarted"], true);
+            assert!(Path::new(result["backup"].as_str().unwrap()).is_file());
+        } else {
+            let message = error(out);
+            assert!(
+                message.contains("previous executable restarted"),
+                "{message}"
+            );
+            running.h.unchanged(ino);
+        }
+        assert_ne!(running.pid(), running.original);
+        running.check();
+    }
+}
+
+#[test]
+fn refuse_unrelated_pid_changed_marker_unsafe_files_and_wrong_port() {
+    let running = Running::new();
+    let dir = running.h.target.parent().unwrap();
+    let pidfile = dir.join("server.pid");
+    fs::write(&pidfile, std::process::id().to_string()).unwrap();
+    assert!(error(running.update(CURRENT, true)).contains("PID"));
+    fs::write(&pidfile, running.original.to_string()).unwrap();
+    fs::write(dir.join(".stackq-v1"), "foreign").unwrap();
+    assert!(error(running.update(CURRENT, true)).contains("marker"));
+    fs::write(dir.join(".stackq-v1"), "stackq\n").unwrap();
+    symlink(dir.join("stack.db"), dir.join("stack.db-journal")).unwrap();
+    assert!(error(running.update(CURRENT, true)).contains("unsafe"));
+    fs::remove_file(dir.join("stack.db-journal")).unwrap();
+    let out = running
+        .h
+        .cmd("", CURRENT)
+        .args(["--json", "--port", "1", "update", "--restart"])
+        .output()
+        .unwrap();
+    assert!(error(out).contains("PID"));
+    running.check();
+    assert_eq!(running.pid(), running.original);
+}
+
+#[test]
+fn managed_server_under_linked_share_directory() {
+    let h = Home::new(true);
+    let share = h.home.path().join(".local/share");
+    let actual = h.home.path().join("other share");
+    fs::rename(&share, &actual).unwrap();
+    symlink(actual, share).unwrap();
+    let running = Running::start(h);
+    let out = running.update(CURRENT, true);
+    assert!(out.status.success(), "{out:?}");
+    assert_ne!(running.original, running.pid());
+    running.check();
+}
+
+#[test]
+fn restart_never_migrates_without_a_backup() {
+    for version in [CURRENT, "1.0.0"] {
+        let running = Running::new();
+        let ino = running.h.target.metadata().unwrap().ino();
+        let cmd = running.h.cmd("", version);
+        // Limit only the updater's file size so VACUUM INTO cannot finish.
+        let mut shell = Command::new("/bin/sh");
+        shell
+            .env_clear()
+            .envs(cmd.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))));
+        let out = shell
+            .args(["-c", r#"trap '' XFSZ; ulimit -f 4; exec "$@""#, "update"])
+            .arg(cmd.get_program())
+            .args(["--port", &running.port, "--json", "update", "--restart"])
+            .output()
+            .unwrap();
+        let message = error(out);
+        assert!(message.contains("back up manually"), "{message}");
+        assert_eq!(running.original, running.pid());
+        assert!(!running.call(&["list"]).status.success());
+        running.h.unchanged(ino);
+    }
+}
+
+#[test]
+fn startup_transaction_requires_confirmation_and_preserves_committed_work() {
+    use std::{
+        io::{Read, Write},
+        os::{fd::OwnedFd, unix::net::UnixStream},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("stack.db");
+    for commit in [false, true] {
+        let (mut parent, child) = UnixStream::pair().unwrap();
+        parent
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+            .to_string();
+        let mut server = Command::new(BIN)
+            .args(["--port", &port, "serve", "--db"])
+            .arg(&path)
+            .stdin(OwnedFd::from(child))
+            .env("STACKQ_UPDATE_STARTUP", "1")
+            .spawn()
+            .unwrap();
+        let mut byte = [0];
+        parent.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'R']);
+        if commit {
+            parent.write_all(b"C").unwrap();
+            parent.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, [b'K']);
+            drop(parent);
+            assert!(
+                Command::new(BIN)
+                    .args(["--port", &port, "add", "test", "committed"])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            server.kill().unwrap();
+        } else {
+            drop(parent);
+        }
+        assert!(!server.wait().unwrap().success());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        if commit {
+            assert_eq!(
+                db.query_row("SELECT title FROM tasks", [], |row| row.get::<_, String>(0))
+                    .unwrap(),
+                "committed"
+            );
+        } else {
+            assert!(!db.table_exists(None, "tasks").unwrap());
+        }
+    }
+}
