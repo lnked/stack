@@ -40,6 +40,15 @@ enum Command {
     },
     /// Show tasks in priority order
     List { project: Option<String> },
+    /// Remove queued and completed tasks from one project or the entire stack
+    Clear {
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        project: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Remove a queued or completed task by ID
+    Remove { id: i64 },
     /// Claim the next available task
     Next(Claim),
     /// Claim a submitted version for independent review
@@ -195,6 +204,19 @@ struct Limit {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Removal {
+    Id(i64),
+    Project(String),
+    All(bool),
+}
+
+#[derive(Serialize, Deserialize)]
+struct RemovalResult {
+    removed: usize,
+}
+
+#[derive(Serialize, Deserialize)]
 struct Task {
     id: i64,
     project: String,
@@ -257,6 +279,7 @@ async fn request(addr: SocketAddrV4, command: Command, json: bool) -> Result<(),
         .build()?;
     let base = format!("http://{addr}");
     let list = matches!(command, Command::List { .. });
+    let removal = matches!(command, Command::Clear { .. } | Command::Remove { .. });
     let metadata = matches!(
         command,
         Command::History { .. }
@@ -265,6 +288,7 @@ async fn request(addr: SocketAddrV4, command: Command, json: bool) -> Result<(),
             | Command::Resume(_)
             | Command::Limit(_)
     );
+    let remove = |scope: Removal| client.post(format!("{base}/remove")).json(&scope);
     let owned = |action: &str, t: OwnedTask| {
         client
             .post(format!("{base}/tasks/{}/{action}", t.id))
@@ -282,6 +306,10 @@ async fn request(addr: SocketAddrV4, command: Command, json: bool) -> Result<(),
         Command::List { project } => client
             .get(format!("{base}/tasks"))
             .query(&[("project", project)]),
+        Command::Clear { project, all } => {
+            remove(project.map_or(Removal::All(all), Removal::Project))
+        }
+        Command::Remove { id } => remove(Removal::Id(id)),
         Command::Next(claim) => client.post(format!("{base}/next")).json(&claim),
         Command::ReviewNext(claim) => client.post(format!("{base}/review-next")).json(&claim),
         Command::Done(t) => owned("done", t),
@@ -310,7 +338,14 @@ async fn request(addr: SocketAddrV4, command: Command, json: bool) -> Result<(),
     if !response.status().is_success() {
         return Err(response.json::<Failure>().await?.error.into());
     }
-    if metadata {
+    if removal {
+        let result = response.json::<RemovalResult>().await?;
+        if json {
+            println!("{}", serde_json::to_string(&result)?);
+        } else {
+            println!("Removed tasks: {}", result.removed);
+        }
+    } else if metadata {
         let data = response.json::<serde_json::Value>().await?;
         if json {
             println!("{data}");

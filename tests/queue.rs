@@ -247,6 +247,11 @@ async fn invalid_requests_leave_the_queue_unchanged() {
             400,
             "integer priority",
         ),
+        ("remove", json!({}), 400, "expected"),
+        ("remove", json!({"all":false}), 400, "all=true"),
+        ("remove", json!({"all":true,"project":"A"}), 400, "expected"),
+        ("remove", json!({"project":" "}), 400, "nonblank"),
+        ("remove", json!({"id":99}), 404, "task not found"),
         ("next", json!({"project":"A","agent":""}), 400, "nonblank"),
         (
             "next",
@@ -608,6 +613,7 @@ fn leases_expire_without_silently_releasing_work() {
     ]);
     db.execute("UPDATE leases SET expires_at=1", []).unwrap();
     assert_eq!(s.cli(&["list"])[0]["expired"], true);
+    assert!(s.error(&["remove", "1"]).contains("assigned"));
     s.cli(&["add", "A", "blocked", "--path", "src/sub"]);
     assert!(s.cli(&["next", "--any", "--agent", "x"]).is_null());
     for op in ["heartbeat", "done", "release"] {
@@ -727,6 +733,7 @@ fn review_is_independent_versioned_and_required_before_unlocking() {
         ])
     };
     assert_eq!(submit(&first, "v1")["status"], "review");
+    assert!(s.error(&["clear", "A"]).contains("pending reviews"));
     assert!(next("y").is_null());
     let review = |agent| s.cli(&["review-next", "--any", "--agent", agent]);
     for name in ["x", "c"] {
@@ -736,6 +743,7 @@ fn review_is_independent_versioned_and_required_before_unlocking() {
     assert_eq!(r["version"], "v1");
     assert_eq!(r["reviewer"], "r");
     assert_eq!(r["status"], "reviewing");
+    assert!(s.error(&["clear", "--all"]).contains("assigned"));
     assert!(review("other").is_null());
     s.error(&[
         "approve",
@@ -818,4 +826,89 @@ fn failed_history_insert_rolls_back_assignment() {
     assert_eq!(s.cli(&["list"])[0]["status"], "queued");
     db.execute_batch("DROP TRIGGER reject_event").unwrap();
     assert_eq!(s.cli(&["next", "A", "--agent", "x"])["status"], "running");
+}
+
+#[test]
+fn remove_and_clear_preserve_history_settings_and_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path());
+    s.cli(&["add", "A", "first"]);
+    let claim = s.cli(&["next", "A", "--agent", "x"]);
+    s.cli(&["done", "1", "--agent", "x", "--lease", lease(&claim)]);
+    s.cli(&[
+        "add",
+        "A",
+        "second",
+        "--depends-on",
+        "1",
+        "--path",
+        "src",
+        "--review",
+        "--coordinator",
+        "lead",
+    ]);
+    let other = s.cli(&["add", "B", "other"]);
+    s.cli(&["pause", "A"]);
+    s.cli(&["limit", "3"]);
+    let settings = s.cli(&["settings"]);
+    for args in [vec!["clear"], vec!["clear", "A", "--all"], vec!["remove"]] {
+        assert_eq!(s.run(&args).status.code(), Some(2));
+    }
+    assert_eq!(s.cli(&["clear", "A"]), json!({"removed":2}));
+    assert_eq!(s.text(&["clear", "A"]), "Removed tasks: 0\n");
+    assert_eq!(s.cli(&["list"]), json!([other]));
+    let events = s.cli(&["history", "A", "--id", "1"]);
+    assert_eq!(events[0]["action"], "add");
+    assert_eq!(events[3]["action"], "remove");
+    assert_eq!(events[3]["previous_status"], "done");
+    assert_eq!(events[3]["status"], "removed");
+    assert_eq!(s.text(&["remove", "3"]), "Removed tasks: 1\n");
+    drop(s);
+    let s = Server::start(dir.path());
+    assert_eq!(s.cli(&["list"]), json!([]));
+    assert_eq!(s.cli(&["settings"]), settings);
+    assert_eq!(s.cli(&["history", "--id", "1"]), events);
+    assert!(s.cli(&["next", "--any", "--agent", "x"]).is_null());
+    assert!(s.error(&["remove", "3"]).contains("not found"));
+    assert!(s.error(&["priority", "3", "1"]).contains("not found"));
+    assert_eq!(s.cli(&["add", "B", "new"])["id"], 4);
+    s.error(&["depend", "4", "3"]);
+    s.error(&["depend", "3", "4"]);
+    s.error(&["add", "B", "stale", "--depends-on", "3"]);
+    s.cli(&["add", "C", "last", "--depends-on", "4"]);
+    assert_eq!(s.cli(&["clear", "--all"]), json!({"removed":2}));
+    assert_eq!(s.cli(&["list"]), json!([]));
+    assert_eq!(s.cli(&["settings"]), settings);
+}
+
+#[test]
+fn removal_is_atomic_on_conflicts_and_database_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(dir.path());
+    s.cli(&["add", "A", "root", "--path", "src"]);
+    s.cli(&["add", "A", "sibling"]);
+    s.cli(&["add", "B", "dependent", "--depends-on", "1"]);
+    let before = s.cli(&["list"]);
+    let events = s.cli(&["history"]);
+    assert!(s.error(&["remove", "1"]).contains("depends"));
+    assert!(s.error(&["clear", "A"]).contains("depends"));
+    let db = rusqlite::Connection::open(dir.path().join("queue.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_remove BEFORE INSERT ON removed_tasks
+        BEGIN SELECT RAISE(ABORT,'no'); END;",
+    )
+    .unwrap();
+    assert_eq!(s.error(&["clear", "--all"]), "database error");
+    assert_eq!(s.cli(&["list"]), before);
+    assert_eq!(s.cli(&["history"]), events);
+    db.execute_batch("DROP TRIGGER reject_remove").unwrap();
+    assert_eq!(s.cli(&["remove", "3"]), json!({"removed":1}));
+    let t = s.cli(&["next", "A", "--agent", "x"]);
+    let running = s.cli(&["list"]);
+    for args in [["remove", "1"], ["clear", "A"], ["clear", "--all"]] {
+        assert!(s.error(&args).contains("assigned"));
+        assert_eq!(s.cli(&["list"]), running);
+    }
+    s.cli(&["release", "1", "--agent", "x", "--lease", lease(&t)]);
+    assert_eq!(s.cli(&["clear", "A"]), json!({"removed":2}));
 }

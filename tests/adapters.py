@@ -218,6 +218,21 @@ class Integration(unittest.TestCase):
             sync()
         self.assertEqual(len(self.cli("list")), 2)
 
+    def test_removed_issue_can_be_imported_again(self):
+        batch = {
+            "project": "demo",
+            "repo": "example/demo",
+            "apply": True,
+            "issues": [{"number": 7, "title": "Test"}],
+        }
+        self.cli("add", "demo", "example/demo#7 Test")
+        for task_id in (1, 2):
+            self.cli("remove", str(task_id))
+            row = request(self.port, "/github", batch)[0]
+            self.assertEqual(row["action"], "create")
+            self.assertEqual(row["task"]["id"], task_id + 1)
+            self.assertEqual(self.cli("list"), [row["task"]])
+
     def test_manual_reference(self):
         self.cli("add", "demo", "Example/Demo#7 Test")
         self.cli("next", "demo", "--agent", "worker")

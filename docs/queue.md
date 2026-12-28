@@ -45,6 +45,14 @@ stackq approve 1 --agent reader --lease "$NEW_CHECK" --version v2
 
 The coordinator cannot claim the task. Anyone who has claimed work on it cannot review it, and vice versa. These checks rely on honest session names in a trusted local environment. Stack cannot verify the actual contents of a revision. A required review blocks `done`. Submitting moves work to `review`, retaining paths and blocking dependents while freeing a worker slot. A review claim moves it to `reviewing`. The `agent` remains the author and `reviewer` identifies the reviewer. Releasing or reclaiming a review returns that version to `review`. Rework returns the task to `queued` and requires a previously unused version. Only approval of the claimed version completes it.
 
+## Removing tasks
+
+`stackq remove 42` removes one task, `stackq clear demo` clears the group of tasks in project `demo`, and `stackq clear --all` clears the whole stack. Clear requires a project or an explicit `--all`. With `--json`, the result is a count such as `{"removed":2}`. An empty group returns zero. An unknown ID returns HTTP 404.
+
+Only `queued` and `done` tasks can be removed. The entire operation fails with HTTP 409 if the selection includes assigned work, a lease (even expired), a pending or active review, or a task required by another task outside the selection.
+
+Removed tasks disappear from lists and claims. History records a `remove` event with status `removed`. IDs are never reused. Pauses and limits stay in place. Removal drops local GitHub bindings. A later import can recreate an open issue with a new ID. There is no undo command. To roll back to an older version, restore the backup as described below.
+
 ## History and HTTP
 
 `stackq history demo --id 1` shows events in commit order. Both filters are optional. A task change and its event commit together. The log includes Unix seconds, project, task ID, agent when supplied, action, previous and current status, and version. It omits leases, titles, paths and request bodies. Keep secrets out of names and version identifiers.
@@ -59,6 +67,7 @@ The coordinator cannot claim the task. Anyone who has claimed work on it cannot 
 | POST /tasks/{id}/priority | Integer `priority`, optional `agent` |
 | POST /pause, /resume | `project`, optional `agent` |
 | POST /limit | Nonnegative integer `limit`, optional `project` and `agent` |
+| POST /remove | Exactly one of `id`, `project` or `all: true` |
 | GET /settings | No parameters |
 | GET /history | Optional query parameters `project` and `id` |
 

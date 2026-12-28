@@ -1,7 +1,7 @@
 mod integrations;
 mod web;
 use super::{Claim, Dependency, Error, Failure, NewTask, Owner, Task};
-use super::{Limit, Priority, Project, Reclaim};
+use super::{Limit, Priority, Project, Reclaim, Removal, RemovalResult};
 use axum::routing::get;
 use axum::{
     Json, Router,
@@ -82,6 +82,11 @@ pub async fn serve(addr: SocketAddrV4, path: PathBuf) -> Result<(), Error> {
                    THEN CASE WHEN r.reviewer IS NULL THEN 'review' ELSE 'reviewing' END
                    ELSE t.status END AS phase
             FROM tasks t LEFT JOIN reviews r ON r.task_id=t.id LEFT JOIN leases l ON l.task_id=t.id;
+        CREATE TABLE IF NOT EXISTS removed_tasks (
+            task_id INTEGER PRIMARY KEY REFERENCES tasks(id)
+        );
+        CREATE VIEW IF NOT EXISTS queue_tasks AS
+            SELECT * FROM task_state WHERE id NOT IN (SELECT task_id FROM removed_tasks);
         CREATE INDEX IF NOT EXISTS running ON tasks(project) WHERE status='running';
         CREATE INDEX IF NOT EXISTS queue ON tasks(project,priority DESC,id) WHERE status='queued';
     ",
@@ -104,6 +109,7 @@ pub async fn serve(addr: SocketAddrV4, path: PathBuf) -> Result<(), Error> {
         .route("/tasks/{id}/rework", post(rework))
         .route("/tasks", post(add).get(list))
         .route("/tasks/{id}/dependencies", post(depend))
+        .route("/remove", post(remove))
         .route("/next", post(next))
         .route("/tasks/{id}/done", post(done))
         .route("/tasks/{id}/release", post(release))
@@ -245,7 +251,7 @@ fn normalize_path(path: &str) -> ApiResult<String> {
 
 fn add_dependency(conn: &Connection, id: i64, dependency: i64) -> ApiResult<()> {
     let exists: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1)",
+        "SELECT EXISTS(SELECT 1 FROM queue_tasks WHERE id=?1)",
         [dependency],
         |r| r.get(0),
     )?;
@@ -272,7 +278,7 @@ fn add_dependency(conn: &Connection, id: i64, dependency: i64) -> ApiResult<()> 
 }
 
 fn read_task(conn: &Connection, id: i64) -> ApiResult<Task> {
-    conn.query_one("SELECT * FROM task_state WHERE id=?1", [id], |row| {
+    conn.query_one("SELECT * FROM queue_tasks WHERE id=?1", [id], |row| {
         task(conn, row)
     })
     .optional()?
@@ -360,7 +366,7 @@ async fn list(
     }
     db.run(move |conn| {
         let mut statement = conn.prepare(
-            "SELECT * FROM task_state WHERE ?1 IS NULL OR project=?1 ORDER BY priority DESC,id",
+            "SELECT * FROM queue_tasks WHERE ?1 IS NULL OR project=?1 ORDER BY priority DESC,id",
         )?;
         Ok(statement
             .query_map([filter.project], |row| task(conn, row))?
@@ -368,6 +374,72 @@ async fn list(
     })
     .await
     .map(Json)
+}
+
+async fn remove(State(db): State<Db>, body: Body<Removal>) -> ApiResult<Json<RemovalResult>> {
+    let Json(scope) = body.map_err(|_| invalid("expected id, project or all=true"))?;
+    db.write(move |c| {
+        // Freeze the scope before deleting links or hiding tasks. DDL rolls back with the write.
+        c.execute_batch("CREATE TEMP TABLE removing (id INTEGER PRIMARY KEY)")?;
+        let removed = match scope {
+            Removal::Id(id) => {
+                let count = c.execute(
+                    "INSERT INTO removing SELECT id FROM queue_tasks WHERE id=?1",
+                    [id],
+                )?;
+                if count == 0 {
+                    return Err(ApiError(StatusCode::NOT_FOUND, "task not found"));
+                }
+                count
+            }
+            Removal::Project(project) => {
+                validate(&project)?;
+                c.execute(
+                    "INSERT INTO removing SELECT id FROM queue_tasks WHERE project=?1",
+                    [project],
+                )?
+            }
+            Removal::All(true) => {
+                c.execute("INSERT INTO removing SELECT id FROM queue_tasks", [])?
+            }
+            Removal::All(false) => return Err(invalid("expected all=true")),
+        };
+        let busy: bool = c.query_one(
+            "SELECT EXISTS(SELECT 1 FROM queue_tasks JOIN removing USING(id)
+             WHERE phase NOT IN ('queued','done') OR expires_at IS NOT NULL)",
+            [],
+            |r| r.get(0),
+        )?;
+        if busy {
+            return Err(conflict("cannot remove assigned tasks or pending reviews"));
+        }
+        let required: bool = c.query_one(
+            "SELECT EXISTS(SELECT 1 FROM dependencies
+             WHERE depends_on IN removing AND task_id NOT IN removing)",
+            [],
+            |r| r.get(0),
+        )?;
+        if required {
+            return Err(conflict("another task depends on a selected task"));
+        }
+        // Keep task IDs and projects for history and never recycle an ID.
+        c.execute_batch(
+            "
+            INSERT INTO history(task_id,action,previous_status,status,version)
+                SELECT id,'remove',phase,'removed',version FROM queue_tasks JOIN removing USING(id)
+                ORDER BY id;
+            DELETE FROM dependencies WHERE task_id IN removing;
+            DELETE FROM paths WHERE task_id IN removing;
+            DELETE FROM reviews WHERE task_id IN removing;
+            DELETE FROM github_issues WHERE task_id IN removing;
+            UPDATE tasks SET title='' WHERE id IN removing;
+            INSERT INTO removed_tasks SELECT id FROM removing;
+            DROP TABLE removing;
+        ",
+        )?;
+        Ok(Json(RemovalResult { removed }))
+    })
+    .await
 }
 
 fn conflict(message: &'static str) -> ApiError {
@@ -537,13 +609,13 @@ async fn claim(db: Db, body: Body<Claim>, review: bool) -> ApiResult<Json<Option
         // Pending reviews hold paths, but consume a slot only after review-next.
         let id: Option<i64> = c
             .query_row(
-                "SELECT q.id FROM task_state q
+                "SELECT q.id FROM queue_tasks q
             WHERE (?1 IS NULL OR q.project=?1) AND q.phase=?2
             AND q.coordinator IS NOT ?3
             AND NOT EXISTS (
                 SELECT 1 FROM settings s WHERE s.project IN ('',q.project)
                 AND (s.paused OR (s.capacity>0 AND s.capacity<=(
-                    SELECT count(*) FROM task_state a WHERE a.phase IN ('running','reviewing')
+                    SELECT count(*) FROM queue_tasks a WHERE a.phase IN ('running','reviewing')
                     AND (s.project='' OR a.project=s.project)
                 )))
             )
@@ -552,12 +624,12 @@ async fn claim(db: Db, body: Body<Claim>, review: bool) -> ApiResult<Json<Option
                 AND h.action=CASE WHEN ?2='review' THEN 'next' ELSE 'review-next' END
             )
             AND NOT EXISTS (
-                SELECT 1 FROM dependencies d JOIN tasks t ON t.id=d.depends_on
+                SELECT 1 FROM dependencies d JOIN queue_tasks t ON t.id=d.depends_on
                 WHERE d.task_id=q.id AND t.status<>'done'
             )
             AND NOT EXISTS (
                 SELECT 1 FROM paths p
-                JOIN tasks r ON r.project=q.project AND r.status='running' AND r.id<>q.id
+                JOIN queue_tasks r ON r.project=q.project AND r.status='running' AND r.id<>q.id
                 JOIN paths held ON held.task_id=r.id
                 WHERE p.task_id=q.id AND (
                     p.path='.' OR held.path='.'

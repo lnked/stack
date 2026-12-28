@@ -119,6 +119,10 @@ Claiming a task reserves all its paths in one atomic operation. While it is `run
 
 `next` ranks only available tasks by priority and age. If all tasks are blocked, it returns the same result as an empty queue. You can still see every task with `list`.
 
+## Removing tasks
+
+Use `stackq remove 42` to remove one task by ID, `stackq clear demo` to clear project `demo`, or `stackq clear --all` to clear the entire stack. Check your selection with `stackq list` first. See [restrictions and history](docs/queue.md#removing-tasks).
+
 ## Server and data
 
 The server listens on `127.0.0.1:7878`. To change the port, use the same option on both sides, for example `stackq --port 8787 serve --db "$HOME/stack.db"` and `stackq --port 8787 list`.
@@ -139,6 +143,7 @@ curl -sS -H 'Content-Type: application/json' -d '{"project":"demo","agent":"work
 | --- | --- | --- |
 | `POST /tasks` | `project`, `title`. Optional fields include `priority`, `depends_on` (array of IDs), and `paths` (array of strings). | Created task, HTTP 201 |
 | `POST /tasks/{id}/dependencies` | `{"depends_on": 1}` | Task with the new dependency |
+| `POST /remove` | `{"id":42}`, `{"project":"demo"}` or `{"all":true}` | Count of removed tasks, e.g. `{"removed":1}` |
 | `GET /tasks` | No body. Optional query parameter `?project=demo`. | Array of tasks |
 | `POST /next` | `project`, `agent` | Claimed task or `null` if none is available |
 | `POST /tasks/{id}/done` | `agent`, `lease` | Completed task |

@@ -129,7 +129,7 @@ fn import(conn: &Connection, b: &Batch) -> ApiResult<Vec<Value>> {
             let prefix = format!("{}#{}", b.repo, i.number);
             let existing = conn
                 .query_row(
-                    "SELECT id FROM tasks WHERE project=?1
+                    "SELECT id FROM queue_tasks WHERE project=?1
                  AND (lower(title)=?2 OR instr(lower(title),?2||' ')=1)
                  ORDER BY id LIMIT 1",
                     params![b.project, prefix],
