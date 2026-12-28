@@ -6,6 +6,21 @@ cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:$PATH"
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
+with_skill=false
+if [[ $# == 1 && "$1" == --with-skill ]]; then
+    with_skill=true
+elif [[ $# != 0 ]]; then
+    fail "Usage: bash setup.sh [--with-skill]"
+fi
+
+install_skill() {
+    if "$with_skill"; then
+        "$bin" skill --help >/dev/null 2>&1 ||
+            fail "Upgrade to Stack 0.4.0 or later with stackq update, then run stackq skill install."
+        "$bin" skill install
+    fi
+}
+
 for tool in cargo rustc cc; do
     command -v "$tool" >/dev/null || fail "Missing $tool. See README.md for prerequisites."
 done
@@ -46,6 +61,7 @@ if [[ -s "$pidfile" ]]; then
             fail "Lease support not confirmed. Stop the old server and follow docs/queue.md before upgrading."
         [[ -L "$bin" ]] || ln -s "$data/stackq" "$bin"
         echo "Stack already running (PID $pid). List tasks with $bin list"
+        install_skill
         exit 0
     fi
 fi
@@ -70,6 +86,7 @@ for ((i=0; i<50; i++)); do
     kill -0 "$pid" 2>/dev/null || fail "Stack did not start. Check $log and port 7878."
     if "$bin" --json list >/dev/null 2>&1 && kill -0 "$pid" 2>/dev/null; then
         echo "Stack running on 127.0.0.1:7878 (PID $pid). List tasks with $bin list"
+        install_skill
         exit 0
     fi
 done

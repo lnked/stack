@@ -10,7 +10,7 @@ Stack is a local task queue for people and agents working across multiple projec
 
 On macOS or Linux, send this prompt to an agent with terminal access.
 
-> Set up the task queues from https://github.com/lnked/stack. Read AGENTS.md and README.md, install the dependencies, start the server, and check the task list. Add the Stack instructions to my personal instructions for future chats. Keep my existing rules intact.
+> Set up the task queues from https://github.com/lnked/stack. Read AGENTS.md and README.md, install the dependencies, start the server, and check the task list. Install the Stack skill for future chats and check its status. Leave my personal instructions unchanged.
 
 The agent needs access to the repository and permission to install software. [AGENTS.md](AGENTS.md) covers setup and configuration for future chats. Once Stack is running, try asking “Show me the tasks for example/docs” or “Claim the next task for example/docs.”
 
@@ -25,6 +25,23 @@ The database (`stack.db`), log (`server.log`), and process ID (`server.pid`) liv
 - **Stop** — Run `ps -p "$(cat ~/.local/share/stackq/server.pid)" -o command=`. Only run `kill PID` after confirming that the PID belongs to your `stackq serve` process. Replace `PID` with the number from `server.pid`.
 - **Manual upgrade** — Stop the server, [back up the database](docs/queue.md#upgrade-and-rollback), update the clone, and run `bash setup.sh` again.
 - **After a reboot** — Update the clone before rerunning `bash setup.sh`. The script rebuilds from that clone and can overwrite a newer CLI. For optional login startup, see [launchd](docs/integrations.md#optional-macos-login-service). Queues stay local to each computer.
+
+## Optional agent skill
+
+With **0.4.0 or later**, run `bash setup.sh --with-skill` to include the [Stack skill](skills/stack/SKILL.md). This also works with a running setup server. Plain `bash setup.sh` skips the skill. For an existing installation, run the following from any directory.
+
+```sh
+stackq skill install
+stackq --json skill status
+```
+
+Codex, Cursor and Gemini CLI share `~/.agents/skills/stack`. Claude Code gets an identical copy in `~/.claude/skills/stack`. Start a new chat and ask “Show my Stack queue” or “Work through this project's queue until nothing is available or you hit a blocker.” No agent settings or personal instruction files are edited. If you previously added a Stack block to your instructions, check it for outdated commands that omit the lease.
+
+- `stackq skill update` refreshes existing managed copies from the installed CLI. `stackq update` does this automatically, including on retry. It never opts you in. Check `skill_error` in JSON if the CLI upgraded but the skill did not.
+- `stackq skill status` reports `absent`, `partial`, `outdated` or `installed`. Repeat `stackq skill install` to restore a missing copy. On conflict, inspect both directories and move your custom files to a safe location before retrying. Stack refuses to replace modified or unmanaged skills.
+- `stackq skill uninstall` removes both managed copies and leaves the queue intact. All four commands accept `--json` before `skill`.
+
+**Upgrading from 0.3.0?** Run `stackq update`, check `stackq --version`, then opt in once with `stackq skill install`. For earlier versions, follow the upgrade steps below first.
 
 ## Update the CLI and server
 

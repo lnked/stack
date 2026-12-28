@@ -69,6 +69,10 @@ case "$*" in
 esac
 test "$MODE" != offline || exit 12
 mkdir source
+if [ "$MODE" = skill ]; then
+    mkdir -p source/skills/stack
+    printf 'new skill' > source/skills/stack/SKILL.md
+fi
 "#,
         );
         script(
@@ -590,4 +594,59 @@ fn startup_transaction_requires_confirmation_and_preserves_committed_work() {
             assert!(!db.table_exists(None, "tasks").unwrap());
         }
     }
+}
+
+#[test]
+fn refresh_only_after_success_and_retry_from_current_binary() {
+    let h = Home::new(true);
+    let skill = h.home.path().join(".agents/skills/stack/SKILL.md");
+    assert!(h.update("", CURRENT).status.success());
+    assert!(!skill.exists());
+    assert!(
+        h.cmd("", CURRENT)
+            .args(["skill", "install"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let original = fs::read(&skill).unwrap();
+    assert!(error(h.update("rollback", "1.0.0")).contains("--version"));
+    assert_eq!(fs::read(&skill).unwrap(), original);
+    use std::os::unix::process::CommandExt;
+    let mut cmd = h.cmd("skill", "1.0.0");
+    unsafe {
+        // SAFETY: umask is async-signal-safe and isolated to this child.
+        cmd.pre_exec(|| {
+            libc::umask(0o002);
+            Ok(())
+        });
+    }
+    let out = cmd.args(["--json", "update"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["skill"], "installed", "{result}");
+    assert_eq!(fs::read(&skill).unwrap(), b"new skill");
+    let other = h.home.path().join(".claude/skills/stack/SKILL.md");
+    assert_eq!(fs::read(&other).unwrap(), b"new skill");
+    // Run the real CLI again to simulate a retry after a CLI-only upgrade.
+    let retry = || {
+        Command::new(BIN)
+            .envs(
+                h.cmd("", CURRENT)
+                    .get_envs()
+                    .filter_map(|(k, v)| v.map(|v| (k, v))),
+            )
+            .args(["--json", "update"])
+            .output()
+            .unwrap()
+    };
+    assert!(retry().status.success());
+    assert_eq!(fs::read(&skill).unwrap(), original);
+    fs::write(&other, "custom").unwrap();
+    let out = retry();
+    assert!(out.status.success(), "{out:?}");
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(result["skill_error"].as_str().unwrap().contains("conflict"));
+    assert_eq!(fs::read(&other).unwrap(), b"custom");
 }

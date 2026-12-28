@@ -1,4 +1,5 @@
 mod server;
+mod skill;
 mod update;
 
 use clap::{Parser, Subcommand};
@@ -23,6 +24,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Manage the shared local agent skill
+    #[command(subcommand)]
+    Skill(skill::Action),
     /// Update the installed CLI and running setup.sh server from main
     Update {
         /// Restart the managed server even if the CLI is already current
@@ -260,6 +264,7 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
     let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, cli.port);
     let result = match cli.command {
+        Command::Skill(action) => skill::run(action, cli.json),
         Command::Update { restart } => update::run(cli.json, restart, addr),
         Command::Serve { db } => server::serve(addr, db).await,
         command => request(addr, command, cli.json).await,
@@ -336,7 +341,7 @@ async fn request(addr: SocketAddrV4, command: Command, json: bool) -> Result<(),
             .get(format!("{base}/history"))
             .query(&[("project", project)])
             .query(&[("id", id)]),
-        Command::Serve { .. } | Command::Update { .. } => unreachable!(),
+        Command::Skill(_) | Command::Serve { .. } | Command::Update { .. } => unreachable!(),
     };
     let response = request.send().await?;
     if !response.status().is_success() {

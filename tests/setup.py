@@ -26,9 +26,9 @@ class SetupTest(unittest.TestCase):
         self.env.setdefault("CARGO_HOME", str(Path.home() / ".cargo"))
         self.env["PATH"] = self.env["CARGO_HOME"] + "/bin:" + self.env["PATH"]
 
-    def install(self, error=None):
+    def install(self, error=None, *args):
         result = subprocess.run(
-            ["bash", "setup.sh"],
+            ["bash", "setup.sh", *args],
             cwd=ROOT,
             env=self.env,
             check=False,
@@ -77,10 +77,12 @@ class SetupTest(unittest.TestCase):
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 7878))
         self.install()
+        self.assertEqual(self.call("skill", "status")["status"], "absent")
         first = self.pid()
         self.assertEqual(self.call("list"), [])
         task = self.call("add", "demo", "Check setup")
-        self.install()
+        self.install(None, "--with-skill")
+        self.assertEqual(self.call("skill", "status")["status"], "installed")
         self.assertEqual(self.pid(), first)
         self.assertEqual(self.call("list"), [task])
         self.stop()
@@ -108,6 +110,23 @@ class SetupTest(unittest.TestCase):
         binary.write_text('#!/bin/sh\ntest "$2" = list || test "$2" = settings\n')
         self.install()
         self.assertEqual(self.cli.resolve(), binary.resolve())
+
+        self.install("Upgrade to Stack", "--with-skill")
+        binary.write_text(
+            '#!/bin/sh\ncase "$2" in\n'
+            'list|settings|--help) exit 0 ;;\n'
+            f'install) exec "{ROOT}/target/debug/stackq" skill install ;;\n'
+            '*) exit 1 ;;\nesac\n'
+        )
+        self.install(None, "--with-skill")
+        for root in [".agents", ".claude"]:
+            skill = self.home / root / "skills/stack/SKILL.md"
+            self.assertEqual(skill.read_bytes(), (ROOT / "skills/stack/SKILL.md").read_bytes())
+        self.assertEqual(self.pid(), os.getpid())
+
+    def test_unknown_option(self):
+        self.install("Usage", "--unexpected")
+        self.assertFalse(self.data.exists())
 
     def test_preserve_command(self):
         self.cli.parent.mkdir(parents=True)

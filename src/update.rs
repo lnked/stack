@@ -67,8 +67,18 @@ fn execute(cmd: &mut Command, cwd: &Path, step: &str) -> Result<Vec<u8>, Error> 
 }
 
 fn download(root: &Path) -> Result<String, Error> {
+    use std::os::unix::process::CommandExt;
+    let mut git = Command::new("git");
+    unsafe {
+        // SAFETY: umask is async-signal-safe and applies only to the child.
+        // Keep the downloaded skill private even with a group-sharing umask.
+        git.pre_exec(|| {
+            libc::umask(0o077);
+            Ok(())
+        });
+    }
     execute(
-        Command::new("git").args([
+        git.args([
             "-c",
             "http.followRedirects=false",
             "clone",
@@ -354,14 +364,23 @@ pub(super) fn run(json_output: bool, restart: bool, addr: SocketAddrV4) -> Resul
         None
     };
     let version = if updated { available.as_str() } else { CURRENT };
+    // Refresh only after a successful upgrade. On retry the installed CLI
+    // supplies its own payload. A skill conflict must not hide a server backup.
+    let source = root.path().join("source");
+    let skill = super::skill::refresh(updated.then_some(source.as_path()));
     if json_output {
         println!(
             "{}",
-            json!({"current":CURRENT,"available":available,"updated":updated,"version":version,"restarted":backup.is_some(),"backup":backup})
+            json!({"current":CURRENT,"available":available,"updated":updated,"version":version,"restarted":backup.is_some(),"backup":backup,"skill":skill.as_ref().ok(),"skill_error":skill.as_ref().err().map(|e|e.to_string())})
         );
     } else {
         if let Some(backup) = backup {
             println!("Server restarted. Backup: {}", backup.display());
+        }
+        match skill {
+            Ok("absent") => {}
+            Ok(status) => println!("Stack skill: {status}"),
+            Err(e) => eprintln!("Stack skill update failed: {e}"),
         }
         println!("stackq {version}");
     }
